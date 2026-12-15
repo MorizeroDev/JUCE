@@ -679,7 +679,9 @@ private:
                                [[maybe_unused]] int expectedBufferSize,
                                oboe::AudioFormat format)
         {
-            if ([[maybe_unused]] auto nativeStream = stream != nullptr ? stream->getNativeStream() : nullptr)
+            if ([[maybe_unused]] auto nativeStream = stream != nullptr && stream->openedOk()
+                                                       ? stream->getNativeStream()
+                                                       : nullptr)
             {
                 jassert (numChannels == 0 || numChannels == nativeStream->getChannelCount());
                 jassert (expectedSampleRate == 0 || expectedSampleRate == nativeStream->getSampleRate());
@@ -711,6 +713,19 @@ private:
                                                          bufferSize,
                                                          static_cast<AudioStreamCallback*> (this));
 
+            if (! outputStream->openedOk())
+            {
+                JUCE_OBOE_LOG ("Failed to open exclusive Oboe output stream, falling back to shared mode");
+                outputStream = std::make_unique<OboeStream> (outputDeviceId,
+                                                             oboe::Direction::Output,
+                                                             oboe::SharingMode::Shared,
+                                                             numOutputChannels,
+                                                             streamFormat,
+                                                             sampleRate,
+                                                             bufferSize,
+                                                             static_cast<AudioStreamCallback*> (this));
+            }
+
             checkStreamSetup (outputStream.get(), outputDeviceId, numOutputChannels,
                               sampleRate, bufferSize, streamFormat);
 
@@ -725,6 +740,19 @@ private:
                                                         sampleRate,
                                                         bufferSize,
                                                         nullptr);
+
+            if (! inputStream->openedOk())
+            {
+                JUCE_OBOE_LOG ("Failed to open exclusive Oboe input stream, falling back to shared mode");
+                inputStream = std::make_unique<OboeStream> (inputDeviceId,
+                                                            oboe::Direction::Input,
+                                                            oboe::SharingMode::Shared,
+                                                            numInputChannels,
+                                                            streamFormat,
+                                                            sampleRate,
+                                                            bufferSize,
+                                                            nullptr);
+            }
 
             checkStreamSetup (inputStream.get(), inputDeviceId, numInputChannels,
                               sampleRate, bufferSize, streamFormat);
