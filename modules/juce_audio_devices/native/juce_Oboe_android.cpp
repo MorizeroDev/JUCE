@@ -135,6 +135,14 @@ static String getOboeString (const Type& value)
     return String (oboe::convertToText (value));
 }
 
+class OboeAudioIODeviceType;
+
+struct OboeRouteChangeTarget
+{
+    std::mutex mutex;
+    OboeAudioIODeviceType* owner = nullptr;
+};
+
 //==============================================================================
 class OboeAudioIODevice final : public AudioIODevice
 {
@@ -146,14 +154,16 @@ public:
                        int maxNumInputChannelsToUse,
                        int outputDeviceIdToUse,
                        const Array<int>& supportedOutputSampleRatesToUse,
-                       int maxNumOutputChannelsToUse)
+                       int maxNumOutputChannelsToUse,
+                       std::shared_ptr<OboeRouteChangeTarget> routeChangeTargetToUse)
         : AudioIODevice (deviceName, oboeTypeName),
           inputDeviceId (inputDeviceIdToUse),
           supportedInputSampleRates (supportedInputSampleRatesToUse),
           maxNumInputChannels (maxNumInputChannelsToUse),
           outputDeviceId (outputDeviceIdToUse),
           supportedOutputSampleRates (supportedOutputSampleRatesToUse),
-          maxNumOutputChannels (maxNumOutputChannelsToUse)
+          maxNumOutputChannels (maxNumOutputChannelsToUse),
+          routeChangeTarget (std::move (routeChangeTargetToUse))
     {
     }
 
@@ -246,6 +256,8 @@ public:
                                                 sampleRate, actualBufferSize));
 
         deviceOpen.store (session != nullptr, std::memory_order_release);
+        replaceRoutedOutputDeviceId (session != nullptr ? session->getRoutedOutputDeviceId()
+                                                        : oboe::kUnspecified);
 
         if (session == nullptr)
             lastError = "Failed to create audio session";
@@ -257,6 +269,7 @@ public:
     {
         stop();
         deviceOpen.store (false, std::memory_order_release);
+        replaceRoutedOutputDeviceId (oboe::kUnspecified);
     }
 
     int getOutputLatencyInSamples() override            { return session != nullptr ? session->getOutputLatencyInSamples() : 0; }
@@ -269,6 +282,7 @@ public:
     String getLastError() override                      { return lastError; }
     bool isPlaying() override                           { return callback.get() != nullptr; }
     int getXRunCount() const noexcept override          { return session != nullptr ? session->getXRunCount() : 0; }
+    int getRoutedOutputDeviceId() const noexcept override     { return routedOutputDeviceId.load (std::memory_order_acquire); }
 
     int getDefaultBufferSize() override
     {
@@ -318,6 +332,7 @@ public:
                     lastError = "Failed to start Oboe audio stream";
                     session->stop();
                     deviceOpen.store (false, std::memory_order_release);
+                    replaceRoutedOutputDeviceId (oboe::kUnspecified);
                     running.store (false, std::memory_order_release);
                     setCallback (nullptr);
                     newCallback->audioDeviceError (lastError);
@@ -548,6 +563,12 @@ private:
             return stream;
         }
 
+        int getDeviceId() const noexcept
+        {
+            return openedOk() && stream != nullptr ? stream->getDeviceId()
+                                                   : oboe::kUnspecified;
+        }
+
         int getXRunCount() const
         {
             if (stream != nullptr)
@@ -672,6 +693,11 @@ private:
         }
 
         int getCurrentBitDepth() const noexcept { return bitDepth; }
+
+        int getRoutedOutputDeviceId() const noexcept
+        {
+            return outputStream != nullptr ? outputStream->getDeviceId() : oboe::kUnspecified;
+        }
 
         int getXRunCount() const
         {
@@ -1028,6 +1054,8 @@ private:
 
             JUCE_OBOE_LOG ("Oboe stream onErrorAfterClose(): " + getOboeString (error));
 
+            bool shouldNotifyRouteChange = false;
+            std::shared_ptr<OboeRouteChangeTarget> targetToNotify;
             AudioIODeviceCallback* failedCallback = nullptr;
             String failureMessage;
 
@@ -1040,8 +1068,10 @@ private:
                 {
                     const SpinLock::ScopedLockType audioCallbackLock { audioCallbackMutex };
 
+                    const auto previousRoutedId = owner.replaceRoutedOutputDeviceId (oboe::kUnspecified);
                     destroyStreams();
 
+                    int currentRoutedId = -1;
                     bool streamRecovered = false;
 
                     if (error == oboe::Result::ErrorDisconnected)
@@ -1052,12 +1082,15 @@ private:
                         {
                             if (start())
                             {
+                                currentRoutedId = owner.normalizeRoutedOutputDeviceId (getRoutedOutputDeviceId());
+                                owner.replaceRoutedOutputDeviceId (currentRoutedId);
                                 owner.deviceOpen.store (true, std::memory_order_release);
                                 streamRecovered = true;
                             }
                             else
                             {
                                 destroyStreams();
+                                owner.replaceRoutedOutputDeviceId (oboe::kUnspecified);
                                 owner.deviceOpen.store (false, std::memory_order_release);
                                 failureMessage = "Failed to restart Oboe streams after disconnection";
                                 JUCE_OBOE_LOG (failureMessage);
@@ -1081,6 +1114,12 @@ private:
                         owner.running.store (false, std::memory_order_release);
                         failedCallback = owner.callback.exchange (nullptr);
                     }
+
+                    shouldNotifyRouteChange = (error == oboe::Result::ErrorDisconnected)
+                                           || (previousRoutedId != currentRoutedId);
+
+                    if (shouldNotifyRouteChange)
+                        targetToNotify = owner.routeChangeTarget;
                 }
 
                 if (failedCallback != nullptr && ! isClosing.load (std::memory_order_acquire))
@@ -1089,6 +1128,9 @@ private:
                     failedCallback->audioDeviceStopped();
                 }
             }
+
+            if (targetToNotify != nullptr)
+                OboeAudioIODevice::notifyRoutedOutputDeviceChanged (std::move (targetToNotify));
         }
 
         void destroyStreams()
@@ -1110,6 +1152,18 @@ private:
         int outputLatency = -1;
     };
 
+    static int normalizeRoutedOutputDeviceId (int id) noexcept
+    {
+        return id > oboe::kUnspecified ? id : -1;
+    }
+
+    int replaceRoutedOutputDeviceId (int id) noexcept
+    {
+        return routedOutputDeviceId.exchange (normalizeRoutedOutputDeviceId (id), std::memory_order_acq_rel);
+    }
+
+    static void notifyRoutedOutputDeviceChanged (std::shared_ptr<OboeRouteChangeTarget> target);
+
     //==============================================================================
     friend class OboeAudioIODeviceType;
     friend class OboeRealtimeThread;
@@ -1117,6 +1171,8 @@ private:
     //==============================================================================
     int actualBufferSize = 0, sampleRate = 0;
     std::atomic<bool> deviceOpen { false };
+    std::atomic<int> routedOutputDeviceId { -1 };
+    std::shared_ptr<OboeRouteChangeTarget> routeChangeTarget;
     String lastError;
     BigInteger activeOutputChans, activeInputChans;
     Atomic<AudioIODeviceCallback*> callback { nullptr };
@@ -1175,10 +1231,18 @@ class OboeAudioIODeviceType final : public AudioIODeviceType
 {
 public:
     OboeAudioIODeviceType()
-        : AudioIODeviceType (OboeAudioIODevice::oboeTypeName)
+        : AudioIODeviceType (OboeAudioIODevice::oboeTypeName),
+          routeChangeTarget (std::make_shared<OboeRouteChangeTarget>())
     {
+        routeChangeTarget->owner = this;
         // Not using scanForDevices() to maintain behaviour backwards compatible with older APIs
         checkAvailableDevices();
+    }
+
+    ~OboeAudioIODeviceType() override
+    {
+        const std::lock_guard<std::mutex> lock (routeChangeTarget->mutex);
+        routeChangeTarget->owner = nullptr;
     }
 
     //==============================================================================
@@ -1234,7 +1298,8 @@ public:
                                       inputDeviceInfo.id, inputDeviceInfo.sampleRates,
                                       inputDeviceInfo.numChannels,
                                       outputDeviceInfo.id, outputDeviceInfo.sampleRates,
-                                      outputDeviceInfo.numChannels);
+                                      outputDeviceInfo.numChannels,
+                                      routeChangeTarget);
     }
 
     static bool isOboeAvailable()
@@ -1244,6 +1309,11 @@ public:
        #else
         return false;
        #endif
+    }
+
+    void notifyDeviceChanged()
+    {
+        callDeviceChangeListeners();
     }
 
  private:
@@ -1424,10 +1494,25 @@ public:
         return {};
     }
 
+    std::shared_ptr<OboeRouteChangeTarget> routeChangeTarget;
     Array<DeviceInfo> inputDevices, outputDevices;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OboeAudioIODeviceType)
 };
+
+void OboeAudioIODevice::notifyRoutedOutputDeviceChanged (std::shared_ptr<OboeRouteChangeTarget> target)
+{
+    if (target != nullptr)
+    {
+        MessageManager::callAsync ([target = std::move (target)]
+        {
+            const std::lock_guard<std::mutex> lock (target->mutex);
+
+            if (target->owner != nullptr)
+                target->owner->notifyDeviceChanged();
+        });
+    }
+}
 
 const char* const OboeAudioIODevice::oboeTypeName = "Android Oboe";
 
