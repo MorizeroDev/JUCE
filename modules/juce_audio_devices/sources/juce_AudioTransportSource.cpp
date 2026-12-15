@@ -110,6 +110,7 @@ void AudioTransportSource::setSource (PositionableAudioSource* const newSource,
         sourceSampleRate = sourceSampleRateToCorrectFor;
 
         playing = false;
+        lastCallbackTicks.store (0, std::memory_order_release);
     }
 
     if (oldMasterSource != nullptr)
@@ -124,6 +125,7 @@ void AudioTransportSource::start()
             const ScopedLock sl (callbackLock);
             playing = true;
             stopped = false;
+            lastCallbackTicks.store (0, std::memory_order_release);
         }
 
         sendChangeMessage();
@@ -134,11 +136,41 @@ void AudioTransportSource::stop()
 {
     if (playing)
     {
-        playing = false;
+        bool shouldWaitForCallback = false;
 
-        int n = 500;
-        while (--n >= 0 && ! stopped)
-            Thread::sleep (2);
+        {
+            const ScopedLock sl (callbackLock);
+            playing = false;
+            const auto lastTicks = lastCallbackTicks.load (std::memory_order_acquire);
+            const auto nowTicks = Time::getHighResolutionTicks();
+            const auto elapsedSeconds = (lastTicks > 0 && nowTicks >= lastTicks)
+                ? Time::highResolutionTicksToSeconds (nowTicks - lastTicks)
+                : 1.0;
+
+            shouldWaitForCallback = isPrepared && ! stopped && lastTicks > 0 && elapsedSeconds <= 0.1;
+            if (! shouldWaitForCallback)
+            {
+                stopped = true;
+                lastCallbackTicks.store (0, std::memory_order_release);
+            }
+        }
+
+        if (shouldWaitForCallback)
+        {
+            int n = 25;
+            while (--n >= 0 && ! stopped)
+                Thread::sleep (2);
+
+            if (! stopped)
+            {
+                const ScopedLock sl (callbackLock);
+                if (! playing)
+                {
+                    stopped = true;
+                    lastCallbackTicks.store (0, std::memory_order_release);
+                }
+            }
+        }
 
         sendChangeMessage();
     }
@@ -241,6 +273,9 @@ void AudioTransportSource::prepareToPlay (int samplesPerBlockExpected, double ne
     if (resamplerSource != nullptr && sourceSampleRate > 0)
         resamplerSource->setResamplingRatio (sourceSampleRate / sampleRate);
 
+    if (playing)
+        stopped = false;
+
     isPrepared = true;
 }
 
@@ -252,6 +287,10 @@ void AudioTransportSource::releaseMasterResources()
         masterSource->releaseResources();
 
     isPrepared = false;
+    lastCallbackTicks.store (0, std::memory_order_release);
+
+    if (! playing)
+        stopped = true;
 }
 
 void AudioTransportSource::releaseResources()
@@ -284,6 +323,7 @@ void AudioTransportSource::getNextAudioBlock (const AudioSourceChannelInfo& info
         }
 
         stopped = ! playing;
+        lastCallbackTicks.store (stopped ? 0 : Time::getHighResolutionTicks(), std::memory_order_release);
 
         for (int i = info.buffer->getNumChannels(); --i >= 0;)
             info.buffer->applyGainRamp (i, info.startSample, info.numSamples, lastGain, gain);
@@ -292,6 +332,7 @@ void AudioTransportSource::getNextAudioBlock (const AudioSourceChannelInfo& info
     {
         info.clearActiveBufferRegion();
         stopped = true;
+        lastCallbackTicks.store (0, std::memory_order_release);
     }
 
     lastGain = gain;

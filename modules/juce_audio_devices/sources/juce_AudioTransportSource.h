@@ -180,6 +180,7 @@ private:
     CriticalSection callbackLock;
     float gain = 1.0f, lastGain = 1.0f;
     std::atomic<bool> playing { false }, stopped { true };
+    std::atomic<int64> lastCallbackTicks { 0 };
     double sampleRate = 44100.0, sourceSampleRate = 0;
     int blockSize = 128, readAheadBufferSize = 0;
     bool isPrepared = false;
