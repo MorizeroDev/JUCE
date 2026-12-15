@@ -245,25 +245,30 @@ public:
                                                 numInputChans, numOutputChans,
                                                 sampleRate, actualBufferSize));
 
-        deviceOpen = session != nullptr;
+        deviceOpen.store (session != nullptr, std::memory_order_release);
 
-        if (! deviceOpen)
+        if (session == nullptr)
             lastError = "Failed to create audio session";
 
         return lastError;
     }
 
-    void close() override                               { stop(); }
-    int getOutputLatencyInSamples() override            { return session->getOutputLatencyInSamples(); }
-    int getInputLatencyInSamples() override             { return session->getInputLatencyInSamples(); }
-    bool isOpen() override                              { return deviceOpen; }
+    void close() override
+    {
+        stop();
+        deviceOpen.store (false, std::memory_order_release);
+    }
+
+    int getOutputLatencyInSamples() override            { return session != nullptr ? session->getOutputLatencyInSamples() : 0; }
+    int getInputLatencyInSamples() override             { return session != nullptr ? session->getInputLatencyInSamples() : 0; }
+    bool isOpen() override                              { return deviceOpen.load (std::memory_order_acquire); }
     int getCurrentBufferSizeSamples() override          { return actualBufferSize; }
-    int getCurrentBitDepth() override                   { return session->getCurrentBitDepth(); }
+    int getCurrentBitDepth() override                   { return session != nullptr ? session->getCurrentBitDepth() : 0; }
     BigInteger getActiveOutputChannels() const override { return activeOutputChans; }
     BigInteger getActiveInputChannels() const override  { return activeInputChans; }
     String getLastError() override                      { return lastError; }
     bool isPlaying() override                           { return callback.get() != nullptr; }
-    int getXRunCount() const noexcept override          { return session->getXRunCount(); }
+    int getXRunCount() const noexcept override          { return session != nullptr ? session->getXRunCount() : 0; }
 
     int getDefaultBufferSize() override
     {
@@ -277,6 +282,9 @@ public:
 
     void start (AudioIODeviceCallback* newCallback) override
     {
+        if (session == nullptr)
+            return;
+
         if (callback.get() != newCallback)
         {
             if (newCallback != nullptr)
@@ -288,11 +296,14 @@ public:
             {
                 // already running
                 if (newCallback == nullptr)
+                {
                     stop();
+                }
                 else
+                {
                     setCallback (newCallback);
-
-                oldCallback->audioDeviceStopped();
+                    oldCallback->audioDeviceStopped();
+                }
             }
             else
             {
@@ -300,12 +311,20 @@ public:
 
                 // session hasn't started yet
                 setCallback (newCallback);
-                running = true;
+                running.store (true, std::memory_order_release);
 
-                session->start();
+                if (! session->start())
+                {
+                    lastError = "Failed to start Oboe audio stream";
+                    session->stop();
+                    deviceOpen.store (false, std::memory_order_release);
+                    running.store (false, std::memory_order_release);
+                    setCallback (nullptr);
+                    newCallback->audioDeviceError (lastError);
+                    newCallback->audioDeviceStopped();
+                    return;
+                }
             }
-
-            callback = newCallback;
         }
     }
 
@@ -314,8 +333,11 @@ public:
         if (session != nullptr)
             session->stop();
 
-        running = false;
-        setCallback (nullptr);
+        running.store (false, std::memory_order_release);
+        auto* oldCallback = callback.exchange (nullptr);
+
+        if (oldCallback != nullptr)
+            oldCallback->audioDeviceStopped();
     }
 
     bool setAudioPreprocessingEnabled (bool) override
@@ -411,7 +433,7 @@ private:
 
     void setCallback (AudioIODeviceCallback* callbackToUse)
     {
-        if (! running)
+        if (! running.load (std::memory_order_acquire))
         {
             callback.set (callbackToUse);
             return;
@@ -479,7 +501,7 @@ private:
             return openResult == oboe::Result::OK;
         }
 
-        void start()
+        bool start()
         {
             jassert (openedOk());
 
@@ -489,12 +511,16 @@ private:
                 auto nextState = oboe::StreamState::Started;
                 int64 timeoutNanos = 1000 * oboe::kNanosPerMillisecond;
 
-                [[maybe_unused]] auto startResult = stream->requestStart();
+                auto startResult = stream->requestStart();
                 JUCE_OBOE_LOG ("Requested Oboe stream start with result: " + getOboeString (startResult));
+
+                if (startResult != oboe::Result::OK)
+                    return false;
 
                 startResult = stream->waitForStateChange (expectedState, &nextState, timeoutNanos);
 
                 JUCE_OBOE_LOG ("Starting Oboe stream with result: " + getOboeString (startResult)
+                                 + "\nNextState = " + getOboeString (nextState)
                                  + "\nUses AAudio = " + String ((int) stream->usesAAudio())
                                  + "\nDirection = " + getOboeString (stream->getDirection())
                                  + "\nSharingMode = " + getOboeString (stream->getSharingMode())
@@ -509,7 +535,11 @@ private:
                                  + "\nBytesPerSample = " + String (stream->getBytesPerSample())
                                  + "\nPerformanceMode = " + getOboeString (stream->getPerformanceMode())
                                  + "\ngetDeviceId = " + String (stream->getDeviceId()));
+
+                return startResult == oboe::Result::OK && nextState == oboe::StreamState::Started;
             }
+
+            return false;
         }
 
         std::shared_ptr<oboe::AudioStream> getNativeStream() const
@@ -628,7 +658,7 @@ private:
                                         int numInputChannels, int numOutputChannels,
                                         int sampleRate, int bufferSize);
 
-        virtual void start() = 0;
+        virtual bool start() = 0;
         virtual void stop() = 0;
         virtual int getOutputLatencyInSamples() = 0;
         virtual int getInputLatencyInSamples() = 0;
@@ -801,19 +831,26 @@ private:
         {
         }
 
-        void start() override
+        bool start() override
         {
-            if (inputStream != nullptr)
-                inputStream->start();
+            if (! openedOk())
+                return false;
 
-            outputStream->start();
+            if (inputStream != nullptr && ! inputStream->start())
+                return false;
+
+            if (! outputStream->start())
+                return false;
 
             isInputLatencyDetectionSupported  = isLatencyDetectionSupported (inputStream.get());
             isOutputLatencyDetectionSupported = isLatencyDetectionSupported (outputStream.get());
+            return true;
         }
 
         void stop() override
         {
+            isClosing.store (true, std::memory_order_release);
+            const SpinLock::ScopedLockType restartLock { streamRestartMutex };
             const SpinLock::ScopedLockType lock { audioCallbackMutex };
 
             destroyStreams();
@@ -991,20 +1028,67 @@ private:
 
             JUCE_OBOE_LOG ("Oboe stream onErrorAfterClose(): " + getOboeString (error));
 
-            const SpinLock::ScopedTryLockType streamRestartLock { streamRestartMutex };
+            AudioIODeviceCallback* failedCallback = nullptr;
+            String failureMessage;
 
-            if (! streamRestartLock.isLocked())
-                return;
+            {
+                const SpinLock::ScopedTryLockType streamRestartLock { streamRestartMutex };
 
-            const SpinLock::ScopedLockType audioCallbackLock { audioCallbackMutex };
+                if (! streamRestartLock.isLocked() || isClosing.load (std::memory_order_acquire))
+                    return;
 
-            destroyStreams();
+                {
+                    const SpinLock::ScopedLockType audioCallbackLock { audioCallbackMutex };
 
-            if (error != oboe::Result::ErrorDisconnected)
-                return;
+                    destroyStreams();
 
-            openStreams();
-            start();
+                    bool streamRecovered = false;
+
+                    if (error == oboe::Result::ErrorDisconnected)
+                    {
+                        openStreams();
+
+                        if (openedOk())
+                        {
+                            if (start())
+                            {
+                                owner.deviceOpen.store (true, std::memory_order_release);
+                                streamRecovered = true;
+                            }
+                            else
+                            {
+                                destroyStreams();
+                                owner.deviceOpen.store (false, std::memory_order_release);
+                                failureMessage = "Failed to restart Oboe streams after disconnection";
+                                JUCE_OBOE_LOG (failureMessage);
+                            }
+                        }
+                        else
+                        {
+                            owner.deviceOpen.store (false, std::memory_order_release);
+                            failureMessage = "Failed to reopen Oboe streams after disconnection";
+                            JUCE_OBOE_LOG (failureMessage);
+                        }
+                    }
+                    else
+                    {
+                        owner.deviceOpen.store (false, std::memory_order_release);
+                        failureMessage = "Oboe stream closed with error: " + getOboeString (error);
+                    }
+
+                    if (! streamRecovered)
+                    {
+                        owner.running.store (false, std::memory_order_release);
+                        failedCallback = owner.callback.exchange (nullptr);
+                    }
+                }
+
+                if (failedCallback != nullptr && ! isClosing.load (std::memory_order_acquire))
+                {
+                    failedCallback->audioDeviceError (failureMessage);
+                    failedCallback->audioDeviceStopped();
+                }
+            }
         }
 
         void destroyStreams()
@@ -1017,6 +1101,7 @@ private:
         AudioBuffer<float> inputStreamSampleBuffer,
                            outputStreamSampleBuffer;
         SpinLock audioCallbackMutex, streamRestartMutex;
+        std::atomic<bool> isClosing { false };
 
         bool isInputLatencyDetectionSupported = false;
         int inputLatency = -1;
@@ -1031,7 +1116,7 @@ private:
 
     //==============================================================================
     int actualBufferSize = 0, sampleRate = 0;
-    bool deviceOpen = false;
+    std::atomic<bool> deviceOpen { false };
     String lastError;
     BigInteger activeOutputChans, activeInputChans;
     Atomic<AudioIODeviceCallback*> callback { nullptr };
@@ -1045,7 +1130,7 @@ private:
 
     std::unique_ptr<OboeSessionBase> session;
 
-    bool running = false;
+    std::atomic<bool> running { false };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OboeAudioIODevice)
 };
