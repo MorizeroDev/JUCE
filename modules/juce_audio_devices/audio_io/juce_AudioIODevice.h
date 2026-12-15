@@ -355,6 +355,10 @@ public:
     */
     virtual int getXRunCount() const noexcept;
 
+    /** Returns the platform device id of the physical output device routed by the current stream,
+        or -1 when unsupported or unavailable.
+    */
+    virtual int getRoutedOutputDeviceId() const noexcept;
     //==============================================================================
 protected:
     /** Creates a device, setting its name and type member variables. */
