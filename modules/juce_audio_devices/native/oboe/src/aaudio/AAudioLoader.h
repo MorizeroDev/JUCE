@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+// Modified by MorizeroDev on 2027-01-02 to backport google/oboe da2161e37c for NDK 30.
+
 #ifndef OBOE_AAUDIO_LOADER_H_
 #define OBOE_AAUDIO_LOADER_H_
 
